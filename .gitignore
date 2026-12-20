@@ -1,0 +1,11 @@
+/release/
+/target/
+/art/
+/devices.properties
+*.exe
+*.pdb
+.env
+*.keystore
+*.jks
+*.apk
+*.idsig

@@ -1,0 +1,13 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent">
+    <FrameLayout android:id="@+id/face" android:layout_width="300dp" android:layout_height="139dp"
+        android:layout_gravity="center" android:background="@drawable/tide">
+        <TextView android:id="@+id/on" style="@style/Key"/>
+        <TextView android:id="@+id/off" style="@style/Key"/>
+        <TextView android:id="@+id/b10" style="@style/Key"/>
+        <TextView android:id="@+id/b25" style="@style/Key"/>
+        <TextView android:id="@+id/b50" style="@style/Key"/>
+        <TextView android:id="@+id/b75" style="@style/Key"/>
+        <TextView android:id="@+id/b100" style="@style/Key"/>
+    </FrameLayout>
+</FrameLayout>
