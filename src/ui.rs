@@ -247,8 +247,68 @@ fn power_indices(on: bool) -> [usize; 2] {
 }
 
 unsafe fn reveal(hwnd: HWND) {
-    ShowWindow(hwnd, SW_RESTORE);
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    keep_on_screen(hwnd);
+    ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
+}
+
+fn fit_widget(saved: Option<POINT>, area: RECT, width: i32, height: i32) -> POINT {
+    let right = (area.right - width).max(area.left);
+    let bottom = (area.bottom - height).max(area.top);
+    let position = saved.unwrap_or(POINT {
+        x: right - 24,
+        y: bottom - 24,
+    });
+    POINT {
+        x: position.x.clamp(area.left, right),
+        y: position.y.clamp(area.top, bottom),
+    }
+}
+
+unsafe fn widget_position(saved: Option<RECT>, width: i32, height: i32) -> Option<POINT> {
+    let saved_monitor = saved
+        .as_ref()
+        .map(|bounds| MonitorFromRect(bounds, MONITOR_DEFAULTTONULL))
+        .filter(|monitor| !monitor.is_null());
+    let monitor = saved_monitor
+        .unwrap_or_else(|| MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY));
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return None;
+    }
+    let position = saved_monitor.and(saved).map(|bounds| POINT {
+        x: bounds.left,
+        y: bounds.top,
+    });
+    Some(fit_widget(position, info.rcWork, width, height))
+}
+
+unsafe fn keep_on_screen(hwnd: HWND) {
+    let mut bounds = RECT::default();
+    if IsIconic(hwnd) != 0 || GetWindowRect(hwnd, &mut bounds) == 0 {
+        return;
+    }
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    if let Some(position) = widget_position(Some(bounds), width, height) {
+        if position.x != bounds.left || position.y != bounds.top {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                position.x,
+                position.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
 }
 
 unsafe fn hide(hwnd: HWND) {
@@ -423,6 +483,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_CLOSE if s.tray_ready => hide(hwnd),
         WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => hide(hwnd),
+        WM_DISPLAYCHANGE => keep_on_screen(hwnd),
+        WM_SETTINGCHANGE if wp as u32 == SPI_SETWORKAREA => keep_on_screen(hwnd),
         WM_TIMER if wp == tray::RETRY => {
             install_tray(hwnd);
         }
@@ -546,11 +608,8 @@ pub fn show(start_hidden: bool) {
         }
         let dpi = GetDpiForSystem() as i32;
         let (width, height) = (320 * dpi / 96, 148 * dpi / 96);
-        let mut area = RECT::default();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
-        let mut x = area.right - width - 24;
-        let mut y = area.bottom - height - 24;
         let mut style = 0;
+        let mut saved = None;
         let raw = fs::read_to_string(settings()).unwrap_or_default();
         let values: Vec<_> = raw
             .split_whitespace()
@@ -565,11 +624,14 @@ pub fn show(start_hidden: bool) {
             if (0..4).contains(&v) {
                 style = v as usize;
             }
-            if !MonitorFromPoint(POINT { x: a, y: b }, MONITOR_DEFAULTTONULL).is_null() {
-                x = a;
-                y = b;
-            }
+            saved = Some(RECT {
+                left: a,
+                top: b,
+                right: a.saturating_add(width),
+                bottom: b.saturating_add(height),
+            });
         }
+        let position = widget_position(saved, width, height).unwrap_or_default();
         STATE.set(State {
             style,
             control,
@@ -583,8 +645,8 @@ pub fn show(start_hidden: bool) {
             class,
             w!("Lumoz"),
             WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
-            x,
-            y,
+            position.x,
+            position.y,
             width,
             height,
             null_mut(),
@@ -605,6 +667,23 @@ pub fn show(start_hidden: bool) {
             DispatchMessageW(&msg);
         }
     }
+}
+#[test]
+fn widget_position_fits_the_monitor_work_area() {
+    let area = RECT {
+        left: -1024,
+        top: -768,
+        right: 0,
+        bottom: -40,
+    };
+    let fallback = fit_widget(None, area, 320, 148);
+    assert_eq!((fallback.x, fallback.y), (-344, -212));
+    let saved = POINT { x: -850, y: -640 };
+    let restored = fit_widget(Some(saved), area, 320, 148);
+    assert_eq!((restored.x, restored.y), (saved.x, saved.y));
+    let partly_offscreen = POINT { x: -30, y: -780 };
+    let fitted = fit_widget(Some(partly_offscreen), area, 320, 148);
+    assert_eq!((fitted.x, fitted.y), (-320, -768));
 }
 #[test]
 fn tray_actions_and_busy_state() {
