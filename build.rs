@@ -1,6 +1,34 @@
-use std::{fs, io};
+use std::{env, fs, io, path::PathBuf, process::Command};
+
+fn embed_icon() -> io::Result<()> {
+    println!("cargo:rerun-if-changed=design/Lumoz.rc");
+    println!("cargo:rerun-if-changed=design/Lumoz.ico");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("Lumoz.res");
+    // Outside a developer shell, look for the resource compiler in the Windows SDK.
+    let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default())
+        .join("Windows Kits/10/bin");
+    let compiler = fs::read_dir(sdk)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("x64/rc.exe"))
+        .filter(|file| file.is_file())
+        .max()
+        .unwrap_or_else(|| PathBuf::from("rc.exe"));
+    let status = Command::new(compiler)
+        .args(["/nologo", "/fo"])
+        .arg(&output)
+        .arg("design/Lumoz.rc")
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("Could not compile the Lumoz icon"));
+    }
+    println!("cargo:rustc-link-arg-bins={}", output.display());
+    Ok(())
+}
 
 fn main() -> io::Result<()> {
+    embed_icon()?;
     println!("cargo:rerun-if-changed=devices.properties");
     let config = match fs::read_to_string("devices.properties") {
         Ok(text) => text,

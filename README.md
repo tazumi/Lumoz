@@ -44,7 +44,16 @@ Button fills are fixed. A brief green outline confirms a successful command.
 All four desktop finishes use the same positions.
 Right-click the widget or press 1 through 4 to change style.
 Drag the outer edge to move it. Use Tab or the arrow keys to select a button, then Space or Enter.
-Right-click to minimize. Escape closes the window.
+Right-click the widget or its notification area icon for **All lights on** and **All lights off**.
+The two commands run independently for Lotus and SkyDIMO.
+Lumoz has a system tray icon while the widget is visible or hidden.
+Escape, closing the widget and minimizing hide it in the system tray.
+Click the tray icon or launch Lumoz again to show it. Choose **Exit** to stop Lumoz.
+
+**Start with Windows** is off by default. Enable it from either menu to start in the
+tray at sign-in for the current Windows user. It registers this copy of Lumoz with
+the `--tray` argument. Turn it off before moving the executable.
+Starting Lumoz does not send any lighting commands.
 The window saves its position and style in %LOCALAPPDATA%/Lumoz/widget.txt.
 The glass effect uses translucent artwork and highlights. No wallpaper access or live blur.
 
@@ -97,7 +106,7 @@ The vendor software handles USB and its own preferences. Lumoz does not edit its
 
 ## Build both clients
 
-Use PowerShell 7 on Windows, Rust MSVC, JDK 17, Android SDK 36 with build tools 36.0.0,
+Use PowerShell 7 on Windows, Rust MSVC, the Windows SDK (rc.exe), JDK 17, Android SDK 36 with build tools 36.0.0,
 ANDROID_HOME and an existing Android debug keystore at %USERPROFILE%/.android/debug.keystore.
 Close the running Windows widget before rebuilding.
 

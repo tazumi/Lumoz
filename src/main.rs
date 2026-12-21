@@ -2,6 +2,7 @@
 mod ble;
 mod faces;
 mod sky;
+mod tray;
 mod ui;
 use std::{env, process::exit};
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -39,8 +40,8 @@ fn parse(args: &[String]) -> Result<Option<Command>, ()> {
 }
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
-    if args.is_empty() {
-        ui::show();
+    if args.is_empty() || args == ["--tray"] {
+        ui::show(!args.is_empty());
         return;
     }
     if args[0].eq_ignore_ascii_case("sky") || args[0].eq_ignore_ascii_case("skydimo") {

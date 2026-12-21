@@ -1,4 +1,4 @@
-use crate::{ble, faces::*, sky};
+use crate::{ble, faces::*, sky, tray};
 use std::{
     cell::Cell,
     fs,
@@ -19,6 +19,7 @@ use windows_sys::{
 
 #[derive(Default, Copy, Clone)]
 struct State {
+    tray_ready: bool,
     style: usize,
     control: usize,
     rgb: u32,
@@ -230,36 +231,104 @@ unsafe fn execute(hwnd: HWND, mut index: usize) {
         PostMessageW(window as HWND, WM_APP, ok as usize, row as isize);
     });
 }
-unsafe fn menu(hwnd: HWND, s: State) {
+const HIDE: usize = 5;
+const EXIT: usize = 6;
+const SHOW: usize = 7;
+const STARTUP: usize = 8;
+const ALL_ON: usize = 20;
+const ALL_OFF: usize = 21;
+
+fn power_indices(on: bool) -> [usize; 2] {
+    [
+        Button::Lotus(crate::Command::Power(on)),
+        Button::Sky(sky::Action::Power(on)),
+    ]
+    .map(|action| ZONES.iter().position(|zone| zone.4 == action).unwrap())
+}
+
+unsafe fn reveal(hwnd: HWND) {
+    ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+}
+
+unsafe fn hide(hwnd: HWND) {
+    if STATE.get().tray_ready {
+        save(hwnd, STATE.get());
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+unsafe fn build_menu(s: State, from_tray: bool, visible: bool, startup: Option<bool>) -> HMENU {
     let m = CreatePopupMenu();
-    for (i, name) in NAMES.iter().enumerate() {
-        AppendMenuW(
-            m,
-            if i == s.style { MF_CHECKED } else { MF_STRING },
-            i + 1,
-            wide(&format!("{name}\t{}", i + 1)).as_ptr(),
-        );
+    if m.is_null() {
+        return m;
     }
-    let controls = CreatePopupMenu();
-    for (i, name) in CONTROLS.iter().enumerate() {
-        AppendMenuW(
-            controls,
-            if i == s.control {
-                MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            10 + i,
-            wide(name).as_ptr(),
-        );
+    let busy = s.sending.iter().any(Option::is_some);
+    let flag = if busy { MF_GRAYED } else { MF_STRING };
+    AppendMenuW(m, flag, ALL_ON, w!("All lights on"));
+    AppendMenuW(m, flag, ALL_OFF, w!("All lights off"));
+    AppendMenuW(m, MF_SEPARATOR, 0, null());
+    if !from_tray {
+        let styles = CreatePopupMenu();
+        for (i, name) in NAMES.iter().enumerate() {
+            AppendMenuW(
+                styles,
+                if i == s.style { MF_CHECKED } else { MF_STRING },
+                i + 1,
+                wide(&format!("{name}\t{}", i + 1)).as_ptr(),
+            );
+        }
+        AppendMenuW(m, MF_POPUP, styles as usize, w!("Widget style"));
+        let controls = CreatePopupMenu();
+        for (i, name) in CONTROLS.iter().enumerate() {
+            AppendMenuW(
+                controls,
+                if i == s.control {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                10 + i,
+                wide(name).as_ptr(),
+            );
+        }
+        AppendMenuW(m, MF_POPUP, controls as usize, w!("Color button"));
+        AppendMenuW(m, MF_SEPARATOR, 0, null());
     }
+    if !visible {
+        AppendMenuW(m, MF_STRING, SHOW, w!("Show widget"));
+    } else {
+        let flag = if s.tray_ready { MF_STRING } else { MF_GRAYED };
+        AppendMenuW(m, flag, HIDE, w!("Hide widget\tEsc"));
+    }
+    let checked = match startup {
+        Some(true) => MF_CHECKED,
+        Some(false) => MF_STRING,
+        None => MF_GRAYED,
+    };
+    AppendMenuW(m, checked, STARTUP, w!("Start with Windows"));
     AppendMenuW(m, MF_SEPARATOR, 0, null());
-    AppendMenuW(m, MF_POPUP, controls as usize, w!("Color button"));
-    AppendMenuW(m, MF_SEPARATOR, 0, null());
-    AppendMenuW(m, MF_STRING, 5, w!("Minimize"));
-    AppendMenuW(m, MF_STRING, 6, w!("Close\tEsc"));
-    let mut p = POINT::default();
-    GetCursorPos(&mut p);
+    AppendMenuW(m, MF_STRING, EXIT, w!("Exit"));
+    m
+}
+
+unsafe fn menu(hwnd: HWND, from_tray: bool, at: Option<POINT>) {
+    let visible = IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0;
+    let m = build_menu(
+        STATE.get(),
+        from_tray,
+        visible,
+        tray::starts_with_windows().ok(),
+    );
+    if m.is_null() {
+        return;
+    }
+    let p = at.unwrap_or_else(|| {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        point
+    });
+    SetForegroundWindow(hwnd);
     let choice = TrackPopupMenu(
         m,
         TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -270,17 +339,47 @@ unsafe fn menu(hwnd: HWND, s: State) {
         null(),
     );
     DestroyMenu(m);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    if choice > 0 && IsWindow(hwnd) != 0 {
+        menu_action(hwnd, choice as usize);
+    }
+}
+
+unsafe fn menu_action(hwnd: HWND, choice: usize) {
+    let s = STATE.get();
     match choice {
-        1..=4 => select(hwnd, choice as usize - 1, s.control),
-        10..=13 => select(hwnd, s.style, choice as usize - 10),
-        5 => {
-            ShowWindow(hwnd, SW_MINIMIZE);
+        1..=4 => select(hwnd, choice - 1, s.control),
+        10..=13 => select(hwnd, s.style, choice - 10),
+        HIDE => hide(hwnd),
+        SHOW => reveal(hwnd),
+        ALL_ON | ALL_OFF if s.sending.iter().all(Option::is_none) => {
+            for index in power_indices(choice == ALL_ON) {
+                execute(hwnd, index);
+            }
         }
-        6 => {
+        STARTUP => {
+            if tray::toggle_startup().is_err() {
+                MessageBoxW(
+                    hwnd,
+                    w!("Could not change Start with Windows."),
+                    w!("Lumoz"),
+                    MB_ICONWARNING,
+                );
+            }
+        }
+        EXIT => {
             DestroyWindow(hwnd);
         }
         _ => {}
     }
+}
+
+unsafe fn install_tray(hwnd: HWND) -> bool {
+    let ready = tray::install(hwnd);
+    let mut s = STATE.get();
+    s.tray_ready = ready;
+    STATE.set(s);
+    ready
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let mut s = STATE.get();
@@ -298,15 +397,44 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
             }
         }
-        WM_CONTEXTMENU => menu(hwnd, s),
+        WM_CONTEXTMENU => menu(hwnd, false, None),
+        tray::CALLBACK => {
+            if IsWindowEnabled(hwnd) == 0 {
+                return 0;
+            }
+            match lp as u16 as u32 {
+                tray::SELECT | tray::KEY_SELECT => reveal(hwnd),
+                WM_CONTEXTMENU => {
+                    let point = POINT {
+                        x: wp as i16 as i32,
+                        y: (wp >> 16) as i16 as i32,
+                    };
+                    menu(
+                        hwnd,
+                        true,
+                        (point.x != -1 || point.y != -1).then_some(point),
+                    );
+                }
+                // Older shells send mouse events without a version-4 icon ID.
+                WM_LBUTTONUP if lp >> 16 == 0 => reveal(hwnd),
+                WM_RBUTTONUP if lp >> 16 == 0 => menu(hwnd, true, None),
+                _ => {}
+            }
+        }
+        WM_CLOSE if s.tray_ready => hide(hwnd),
+        WM_SYSCOMMAND if wp as u32 & 0xfff0 == SC_MINIMIZE => hide(hwnd),
+        WM_TIMER if wp == tray::RETRY => {
+            install_tray(hwnd);
+        }
+        _ if msg != 0 && msg == tray::taskbar_created() => {
+            install_tray(hwnd);
+        }
         WM_KEYDOWN => {
             let count = keys(s.open).len();
             match wp as u16 {
                 49..=52 => select(hwnd, wp - 49, s.control),
                 VK_ESCAPE if s.open => toggle_palette(hwnd, s),
-                VK_ESCAPE => {
-                    DestroyWindow(hwnd);
-                }
+                VK_ESCAPE => hide(hwnd),
                 VK_RETURN | VK_SPACE => {
                     if let Some(i) = s.focus {
                         execute(hwnd, i);
@@ -346,23 +474,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             STATE.set(s);
             paint(hwnd, s);
             if wp == 0 {
-                MessageBoxW(
-                    hwnd,
-                    if lp == 1 {
-                        w!("Check the USB cable and open SkyDIMO, then try again.")
-                    } else {
-                        w!("Check Bluetooth, close Lotus LampX and try again.")
-                    },
-                    if lp == 1 {
-                        w!("SkyDIMO unavailable")
-                    } else {
-                        w!("Lotus unavailable")
-                    },
-                    MB_ICONWARNING,
-                );
+                let (title, message) = if lp == 1 {
+                    (
+                        "SkyDIMO unavailable",
+                        "Check the USB cable and open SkyDIMO, then try again.",
+                    )
+                } else {
+                    (
+                        "Lotus unavailable",
+                        "Check Bluetooth, close Lotus LampX and try again.",
+                    )
+                };
+                if IsWindowVisible(hwnd) != 0 || !tray::warn(hwnd, title, message) {
+                    MessageBoxW(
+                        hwnd,
+                        wide(message).as_ptr(),
+                        wide(title).as_ptr(),
+                        MB_ICONWARNING,
+                    );
+                }
             }
         }
-        WM_TIMER => {
+        WM_TIMER if wp == 1 => {
             KillTimer(hwnd, 1);
             s.ok = None;
             STATE.set(s);
@@ -379,6 +512,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_EXITSIZEMOVE => save(hwnd, s),
         WM_DESTROY => {
+            tray::remove(hwnd);
             save(hwnd, s);
             PostQuitMessage(0);
         }
@@ -387,20 +521,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     0
 }
 
-pub fn show() {
+pub fn show(start_hidden: bool) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         let instance = GetModuleHandleW(null());
         let class = w!("LumozGlass");
         let existing = FindWindowW(class, null());
         if !existing.is_null() {
-            ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            if !start_hidden {
+                reveal(existing);
+            }
             return;
         }
         let wc = WNDCLASSW {
             lpfnWndProc: Some(proc),
             hInstance: instance,
+            hIcon: LoadIconW(instance, 1usize as *const u16),
             lpszClassName: class,
             hCursor: LoadCursorW(null_mut(), IDC_HAND),
             ..Default::default()
@@ -443,7 +579,7 @@ pub fn show() {
             ..State::default()
         });
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_APPWINDOW,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             class,
             w!("Lumoz"),
             WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
@@ -460,11 +596,62 @@ pub fn show() {
             return;
         }
         paint(hwnd, STATE.get());
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !install_tray(hwnd) || !start_hidden {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+#[test]
+fn tray_actions_and_busy_state() {
+    unsafe {
+        for visible in [false, true] {
+            for enabled in [false, true] {
+                let mut s = State::default();
+                if visible {
+                    s.sending[1] = Some(8);
+                }
+                let m = build_menu(s, true, visible, Some(enabled));
+                assert!(!m.is_null());
+                assert_eq!(GetMenuItemCount(m), 7);
+                for (position, id) in [
+                    (0, ALL_ON),
+                    (1, ALL_OFF),
+                    (3, if visible { HIDE } else { SHOW }),
+                    (4, STARTUP),
+                    (6, EXIT),
+                ] {
+                    assert_eq!(GetMenuItemID(m, position), id as u32);
+                }
+                assert_eq!(
+                    GetMenuState(m, STARTUP as u32, MF_BYCOMMAND) & MF_CHECKED != 0,
+                    enabled
+                );
+                for id in [ALL_ON, ALL_OFF] {
+                    assert_eq!(
+                        GetMenuState(m, id as u32, MF_BYCOMMAND) & MF_GRAYED != 0,
+                        s.sending[1].is_some()
+                    );
+                }
+                DestroyMenu(m);
+            }
+        }
+    }
+}
+#[test]
+fn all_lights_targets_both_rows_in_either_view() {
+    for on in [true, false] {
+        let [lotus, sky] = power_indices(on);
+        for open in [true, false] {
+            assert_eq!(
+                keys(open)[lotus].4,
+                Button::Lotus(crate::Command::Power(on))
+            );
+            assert_eq!(keys(open)[sky].4, Button::Sky(sky::Action::Power(on)));
         }
     }
 }
